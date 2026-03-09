@@ -231,7 +231,10 @@ def _format_first_turn(question: str, agent_name: str, session: dict) -> str:
         f"- Read the task carefully and follow all its constraints.\n"
         f"- Use your tools (Read, Bash, Write, Edit) as needed to accomplish it.\n"
         f"- Do not just describe what to do — actually do it.\n"
-        f"- Summarize what you did, every file changed, and why."
+        f"- Summarize what you did, every file changed, and why.\n"
+        f"- INTEGRITY RULE: Only report verified, objective facts. Never fabricate, "
+        f"assume, or extrapolate results you have not actually observed. "
+        f"If something was not checked, explicitly say so."
         f"{RESPONSE_FOOTER}"
     )
 
@@ -288,6 +291,9 @@ def _format_subsequent_turn(
         "  3. If you find no issues, state which key claims you independently verified and how.\n"
         "- Only write [CONSENSUS] after your own independent review confirms the work is complete.\n"
         "- Shallow agreement without evidence = failure. Find problems or prove there are none.\n"
+        "- INTEGRITY RULE: Only report verified, objective facts. Never fabricate, "
+        "assume, or extrapolate results you have not actually observed. "
+        "If something was not checked, explicitly say so.\n"
         "- If writing [CONSENSUS], use ONLY the system-prompt block format:\n"
         "  [CONSENSUS] / SUMMARY / AGREED / OPEN_RISKS / ORIGINAL_TASK / ACTIONS_TAKEN / FILES_CHANGED\n"
         "  Do NOT use the `---` footer after [CONSENSUS]. OPEN_RISKS is REQUIRED (use 'none' if absent).\n"
@@ -642,7 +648,7 @@ async def run_consensus_loop(
         else itertools.count(start_iteration)
     )
 
-    with Live(console=console, auto_refresh=False, vertical_overflow="crop") as live:
+    with Live(console=console, refresh_per_second=15, vertical_overflow="crop") as live:
         if tools_mode == "suggest-only":
             codex_runner.on_approval = _make_approval_handler(live)
         # NOTE: Claude approval is NOT functional in the current architecture.

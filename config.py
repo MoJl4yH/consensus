@@ -90,7 +90,10 @@ RESPONSE_FOOTER = (
     "---\n"
     "ORIGINAL_TASK: <one-line restatement>\n"
     "ACTIONS_TAKEN:\n- <what you did / proposed / solved>\n"
-    "FILES_CHANGED:\n- <path and change type, or 'none'>"
+    "FILES_CHANGED:\n- <path and change type, or 'none'>\n"
+    "NOTE: FILES_CHANGED must list only file paths and brief change descriptions "
+    "(e.g. '- foo.py (added function bar)'). Do NOT include diffs, code snippets, "
+    "or +/- lines — prose only."
 )
 
 ROLES = {
