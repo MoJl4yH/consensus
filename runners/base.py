@@ -189,10 +189,21 @@ class BaseCLIRunner:
         write_fd = os.dup(master_fd)
         write_future: "asyncio.Future | None" = None
 
+        def _write_all(fd: int, data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                try:
+                    written = os.write(fd, view)
+                except InterruptedError:
+                    continue
+                if written <= 0:
+                    raise OSError("short PTY write")
+                view = view[written:]
+
         def _write_prompt(fd: int) -> None:
             try:
-                os.write(fd, encoded_prompt)
-                os.write(fd, b"\x04\x04")
+                _write_all(fd, encoded_prompt)
+                _write_all(fd, b"\x04\x04")
             finally:
                 try:
                     os.close(fd)

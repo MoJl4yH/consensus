@@ -35,6 +35,9 @@ _SPINNER_FRAMES    = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "�
 _DISPLAY_LINES     = 30    # max lines shown in live panel (prevents scroll spam)
 _PANEL_LINES       = 60    # max lines shown in permanent panel after agent finishes
 _THINKING_BUF_MAX  = 2000  # cap on accumulated Claude thinking_delta buffer (chars)
+_SPINNER_INTERVAL  = 0.5   # coarse refresh keeps out_log smaller while still showing progress
+_ACTIVITY_MAX_KEEP = 20    # panel shows only the latest activity; bound memory and render cost
+_CODEX_PROGRESS_STEP = 2000  # update char-count progress in coarse buckets, not every tiny chunk
 
 
 def _extract_footer_block(raw_footer: str) -> str:
@@ -149,6 +152,39 @@ def _tail_text(text: str, max_lines: int = _DISPLAY_LINES) -> str:
     return text
 
 
+def _append_activity(activity_lines: list[str], label: str) -> None:
+    clean = label.strip()
+    if not clean:
+        return
+    activity_lines.append(clean)
+    if len(activity_lines) > _ACTIVITY_MAX_KEEP:
+        del activity_lines[:-_ACTIVITY_MAX_KEEP]
+
+
+def _codex_activity_label(raw_text: str) -> str | None:
+    """
+    Keep Codex terminal activity terse:
+    - show approvals and high-signal tool/file events
+    - suppress free-form reasoning and raw shell command previews
+    """
+    stripped = raw_text.strip()
+    if not stripped:
+        return None
+    if stripped.startswith("[⚡"):
+        return stripped
+    if stripped.startswith(("🔧", "📝", "📋", "✓")):
+        return stripped
+    return None
+
+
+def _missing_peer_message(agent_name: str, iteration: int) -> str:
+    return (
+        "[NO PEER MESSAGE]\n"
+        f"Peer agent {agent_name.upper()} produced no usable text output in iteration {iteration}.\n"
+        "Proceed from the ORIGINAL TASK and verify the source independently."
+    )
+
+
 def collect_env_meta() -> dict:
     """
     Collect CLI versions and runtime info for session reproducibility.
@@ -218,8 +254,12 @@ def _format_subsequent_turn(
             f"ORIGINAL TASK — all constraints still apply:\n{question}\n"
         )
     if history and not has_resume:
-        # BUG-NEW-2 FIX: last history entry == peer_message (just saved) — exclude to avoid duplication.
-        hist_to_show = history[:-1]
+        # Exclude the last history item only when it is exactly the same peer message
+        # we are already passing below. Placeholder peer text / stale handoff must not
+        # silently drop the newest real message from history.
+        hist_to_show = history
+        if hist_to_show and hist_to_show[-1]["content"] == peer_message:
+            hist_to_show = hist_to_show[:-1]
         if hist_to_show:
             lines.append("=== CONVERSATION HISTORY ===")
             for msg in hist_to_show:
@@ -229,7 +269,12 @@ def _format_subsequent_turn(
                 lines.append(f"[{msg['agent'].upper()}]: {content}")
             lines.append("=== END HISTORY ===\n")
     # F2+F3: smart peer message — strip footer duplicates, extract summary block
-    lines.append(f"PEER AGENT SAID:\n{_build_peer_message(peer_message)}\n")
+    peer_heading = (
+        "PEER AGENT STATUS"
+        if peer_message.lstrip().startswith("[NO PEER MESSAGE]")
+        else "PEER AGENT SAID"
+    )
+    lines.append(f"{peer_heading}:\n{_build_peer_message(peer_message)}\n")
     lines.append(
         f"You are {intro} ({agent_name.upper()}). Review your peer's work above.\n"
         "- Re-read the ORIGINAL TASK — follow its constraints exactly.\n"
@@ -349,9 +394,17 @@ async def _run_agent(
     _tokens_out     = 0
     _cost_usd       = 0.0
     _thinking_buf   = ""   # accumulated Claude thinking fragments (updated in-place)
+    _last_live_key: tuple | None = None
     start = time.monotonic()
     first_output = asyncio.Event()
     preview = (question[:80] + "…") if len(question) > 80 else question
+
+    def _refresh_live(renderable, key: tuple) -> None:
+        nonlocal _last_live_key
+        if key == _last_live_key:
+            return
+        _last_live_key = key
+        live.update(renderable, refresh=True)
 
     async def _spinner() -> None:
         frames = itertools.cycle(_SPINNER_FRAMES)
@@ -363,9 +416,12 @@ async def _run_agent(
             if activity_lines:
                 recent = "\n".join(markup_escape(ln) for ln in activity_lines[-10:])
                 body += f"\n\n[dim]Activity:\n{recent}[/dim]"
-            live.update(_panel(agent_name, iteration, body, markup=True))
+            _refresh_live(
+                _panel(agent_name, iteration, body, markup=True),
+                ("spinner", body),
+            )
             try:
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(_SPINNER_INTERVAL)
             except asyncio.CancelledError:
                 return
 
@@ -405,17 +461,36 @@ async def _run_agent(
                 raw_text = chunk[1:]
                 stripped = raw_text.strip()
 
+                if agent_name == "codex":
+                    _thinking_buf = ""
+                    label = _codex_activity_label(raw_text)
+                    if label:
+                        _append_activity(activity_lines, label[:200])
+                    if first_output.is_set():
+                        if _TOKEN.search(full_response):
+                            _refresh_live(
+                                _panel(agent_name, iteration, _tail_with_consensus(full_response), activity=None),
+                                ("consensus", _tail_with_consensus(full_response)),
+                            )
+                        else:
+                            panel_text = _tail_text(full_response)
+                            _refresh_live(
+                                _panel(agent_name, iteration, panel_text, activity=activity_lines),
+                                ("response", panel_text, tuple(activity_lines[-10:])),
+                            )
+                    continue
+
                 if stripped.startswith("🔧"):
                     # Tool call marker — always a new entry; reset thinking buffer
                     _thinking_buf = ""
-                    activity_lines.append(stripped)
+                    _append_activity(activity_lines, stripped)
                 elif raw_text.endswith("\n"):
                     # Complete line (Codex thinking lines) — new entry; reset buffer
                     _thinking_buf = ""
                     ln_clean = stripped.lstrip("*").rstrip("*").strip()
                     if len(ln_clean) >= 2:
                         label = ("💭 " + ln_clean[:200] + "…") if len(ln_clean) > 200 else ("💭 " + ln_clean)
-                        activity_lines.append(label)
+                        _append_activity(activity_lines, label)
                 else:
                     # Tiny fragment (Claude thinking_delta) — accumulate with cap, update in-place
                     _thinking_buf = (_thinking_buf + raw_text)[-_THINKING_BUF_MAX:]
@@ -426,18 +501,22 @@ async def _run_agent(
                             if activity_lines and activity_lines[-1].startswith("💭"):
                                 activity_lines[-1] = label   # update in-place
                             else:
-                                activity_lines.append(label)
+                                _append_activity(activity_lines, label)
                             break
 
                 if first_output.is_set():
                     # Spinner is gone; refresh live panel with tool activity visible
                     if _TOKEN.search(full_response):
-                        live.update(_panel(agent_name, iteration, _tail_with_consensus(full_response), activity=None))
+                        _refresh_live(
+                            _panel(agent_name, iteration, _tail_with_consensus(full_response), activity=None),
+                            ("consensus", _tail_with_consensus(full_response)),
+                        )
                     else:
-                        live.update(_panel(
-                            agent_name, iteration, _tail_text(full_response),
-                            activity=activity_lines,
-                        ))
+                        panel_text = _tail_text(full_response)
+                        _refresh_live(
+                            _panel(agent_name, iteration, panel_text, activity=activity_lines),
+                            ("response", panel_text, tuple(activity_lines[-10:])),
+                        )
                 continue  # Don't set first_output; spinner keeps running
 
             if not first_output.is_set():
@@ -448,12 +527,18 @@ async def _run_agent(
                 except asyncio.CancelledError:
                     pass
             full_response += chunk
-            # Live panel: show tail; switch to consensus mode if token detected
+            # Live panel: consensus mode if token detected, otherwise show response tail
             if _TOKEN.search(full_response):
-                live.update(_panel(agent_name, iteration, _tail_with_consensus(full_response), activity=None))
+                _refresh_live(
+                    _panel(agent_name, iteration, _tail_with_consensus(full_response), activity=None),
+                    ("consensus", _tail_with_consensus(full_response)),
+                )
             else:
-                live.update(_panel(agent_name, iteration, _tail_text(full_response),
-                                   activity=activity_lines))
+                panel_text = _tail_text(full_response)
+                _refresh_live(
+                    _panel(agent_name, iteration, panel_text, activity=activity_lines),
+                    ("response", panel_text, tuple(activity_lines[-10:])),
+                )
     except (RuntimeError, OSError) as exc:
         # OSError covers BrokenPipeError / ConnectionResetError that escape from
         # runner transports if stdin write fails before the try/except there triggers.
@@ -479,7 +564,7 @@ async def _run_agent(
     console.print(final_panel)
     live.start(refresh=True)
     # Clear live area so next agent's spinner starts clean
-    live.update(Text(""))
+    live.update(Text(""), refresh=True)
     return full_response, _tokens_in, _tokens_out, _cost_usd
 
 
@@ -557,7 +642,7 @@ async def run_consensus_loop(
         else itertools.count(start_iteration)
     )
 
-    with Live(console=console, refresh_per_second=5, vertical_overflow="crop") as live:
+    with Live(console=console, auto_refresh=False, vertical_overflow="crop") as live:
         if tools_mode == "suggest-only":
             codex_runner.on_approval = _make_approval_handler(live)
         # NOTE: Claude approval is NOT functional in the current architecture.
@@ -647,6 +732,7 @@ async def run_consensus_loop(
                         consensus_flag=0, raw_size=0,
                         tokens_in=_tok_in, tokens_out=_tok_out, cost_usd=None,
                     )
+                    current_peer_message = _missing_peer_message(agent_name, iteration)
                     is_first_turn = False
                     continue  # skip peer handoff; don't update current_peer_message
 

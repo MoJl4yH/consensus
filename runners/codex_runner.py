@@ -25,15 +25,14 @@ _NOISE_RE = re.compile(
 # Confirmed format: "session id: <uuid>" (second line of the two "--------" separators).
 _SESSION_RE = re.compile(r"^session id:\s+([a-f0-9-]{36})$", re.IGNORECASE)
 
-# Strict exec-completion detector.
-# Each branch is anchored to end-of-line (\s*$) so that phrases like
-# "exited with code 1 during tests." or "succeeded in 2s because …"
-# appearing in analytical prose do NOT falsely confirm a pending exec block.
-# Optional colon (:?) handles Codex format "succeeded in 50ms:".
+# Exec-completion detector: searches anywhere in the line so it matches both
+# standalone "succeeded in 50ms:" lines AND the combined Codex format
+# "<command> in <dir> succeeded in 50ms:" (completion embedded in command line).
+# Requires digits+unit to avoid false positives like "succeeded in demonstrating…".
 _EXEC_COMPLETE_RE = re.compile(
-    r"succeeded in \d+(?:\.\d+)?(?:ms|s):?\s*$"
-    r"|exited with code \d+\s*$"
-    r"|exited \(\d+\)\s*$",
+    r"succeeded in \d+(?:\.\d+)?(?:ms|s):?"
+    r"|exited with code \d+"
+    r"|exited \(\d+\)",
     re.IGNORECASE,
 )
 
@@ -41,8 +40,10 @@ _EXEC_COMPLETE_RE = re.compile(
 _PLAN_UPDATE_RE = re.compile(r"^Plan\s+update:?\s*$", re.IGNORECASE)
 _FILE_UPDATE_RE = re.compile(r"^file\s+update:?\s*$", re.IGNORECASE)
 _PLAN_BULLET_RE = re.compile(r"^\s+[→•✓✗➤►▶]")
-_FILE_OP_RE     = re.compile(r"^[MDAamod]\s+/")
+_FILE_OP_RE     = re.compile(r"^([MDAmda])\s+(.+?)\s*$")
 _DIFF_LINE_RE   = re.compile(r"^diff --git|^index |^---\s+[ab]/|^\+\+\+\s+[ab]/|^@@|^[+\- ]")
+_TOKEN_COUNT_RE = re.compile(r"^[\d,]+$")
+_PENDING_EXEC_MAX_LINES = 48
 
 
 class CodexRunner(BaseCLIRunner):
@@ -134,8 +135,10 @@ class CodexRunner(BaseCLIRunner):
         found_codex        = False
         found_end          = False
         in_thinking        = False
+        saw_thinking       = False
         in_header          = True
-        grab_count         = False
+        pending_usage      = False
+        pending_usage_count: str | None = None
         sep_count          = 0   # count "--------" separators; header ends after 2nd
         in_exec            = False   # F1: inside exec tool block (command + output)
         exec_hdr_done      = False   # F1: already emitted the command preview line
@@ -148,12 +151,19 @@ class CodexRunner(BaseCLIRunner):
         file_update_is_full  = False   # 5.7: True = Format A (D /path, full file content)
         file_update_path     = ""      # 5.7: current file path being updated
         line_buf           = ""
+        response_line_set: set[str] = set()
+
+        def _remember_response_line(text: str) -> None:
+            clean = text.strip()
+            if clean:
+                response_line_set.add(clean)
 
         async for chunk in super().stream(self._build_prompt(prompt)):
             line_buf += chunk
 
             while "\n" in line_buf:
                 line, line_buf = line_buf.split("\n", 1)
+                stripped = line.strip()
 
                 # Parse session_id from PTY header (between the two "--------" lines)
                 if in_header:
@@ -166,15 +176,30 @@ class CodexRunner(BaseCLIRunner):
                             in_header = False
 
                 if found_end:
-                    # Grab token count from the line right after "tokens used"
-                    if grab_count:
-                        count_str = line.strip()
-                        if count_str:
-                            yield USAGE_PREFIX + f"~{count_str} tok"
-                            grab_count = False
                     continue  # Drain duplicate section silently
 
-                stripped = line.strip()
+                if pending_usage_count is not None:
+                    if not stripped:
+                        continue
+                    if stripped in response_line_set:
+                        yield USAGE_PREFIX + f"~{pending_usage_count} tok"
+                        pending_usage_count = None
+                        found_end = True
+                        continue
+                    yield "tokens used\n"
+                    _remember_response_line("tokens used")
+                    yield pending_usage_count + "\n"
+                    _remember_response_line(pending_usage_count)
+                    pending_usage_count = None
+
+                if pending_usage:
+                    if _TOKEN_COUNT_RE.fullmatch(stripped):
+                        pending_usage = False
+                        pending_usage_count = stripped
+                        continue
+                    yield "tokens used\n"
+                    _remember_response_line("tokens used")
+                    pending_usage = False
 
                 # 4.2А: approval event echo — display-only, never part of response body
                 if found_codex and _APPROVAL_EVENT_RE.match(stripped):
@@ -182,7 +207,7 @@ class CodexRunner(BaseCLIRunner):
                     continue
 
                 if not found_codex:
-                    if stripped == "codex":
+                    if stripped == "codex" and not in_header:
                         found_codex        = True
                         _at_block_boundary = True   # exec valid on the very next non-blank line
                         in_thinking        = False
@@ -196,10 +221,24 @@ class CodexRunner(BaseCLIRunner):
                         if not all(c == "." for c in stripped):
                             if not _NOISE_RE.search(stripped):
                                 yield THINKING_PREFIX + line + "\n"
+                    elif not in_header and _EXEC_COMPLETE_RE.search(line) and stripped:
+                        # Pre-codex exec completion — show in activity so the user sees
+                        # what Codex is doing before the first "codex" boundary marker.
+                        yield THINKING_PREFIX + f"🔧 {stripped[:120]}\n"
                     continue
 
                 # === 5.7: Plan/file update block detection — FIRST, before other handlers ===
-                if not found_end:
+                # But only outside exec states: command output may legitimately contain
+                # lines like "Plan update:" / "file update:" and must stay hidden
+                # inside the tool block instead of switching parser modes mid-exec.
+                if (
+                    _at_block_boundary
+                    and not found_end
+                    and not pending_exec
+                    and not in_exec
+                    and not in_plan_update
+                    and not in_file_update
+                ):
                     if _PLAN_UPDATE_RE.match(stripped):
                         in_plan_update = True; in_file_update = False; file_update_is_full = False
                         continue
@@ -213,11 +252,16 @@ class CodexRunner(BaseCLIRunner):
                     if _PLAN_BULLET_RE.match(line):
                         bullet_clean = stripped.lstrip("→•✓✗➤►▶ ").strip()
                         yield THINKING_PREFIX + f"📋 {bullet_clean[:120]}\n"
+                    elif stripped == "codex":
+                        # "codex" marker ends plan_update — treat as block boundary, don't yield
+                        in_plan_update = False
+                        _at_block_boundary = True
                     else:
                         in_plan_update = False
                         _at_block_boundary = False  # narrative line after bullets resets boundary
                         if stripped:
                             yield line + "\n"
+                            _remember_response_line(line)
                     continue
 
                 # === File update: drain contents ===
@@ -225,16 +269,18 @@ class CodexRunner(BaseCLIRunner):
                     # PTY terminators first (so "tokens used" is not yielded as text)
                     if stripped == "tokens used":
                         in_file_update = False; file_update_is_full = False
-                        found_end = True; grab_count = True
+                        pending_usage = True
                         continue
                     if stripped == "codex":
                         in_file_update = False; file_update_is_full = False
+                        _at_block_boundary = True  # "codex" is a block boundary marker
                         continue
                     # Format A: first operation line (D /path, M /path, A /path)
-                    if not file_update_path and _FILE_OP_RE.match(stripped):
-                        op_char = stripped[0].upper()
+                    m_file_op = _FILE_OP_RE.match(stripped)
+                    if not file_update_path and m_file_op:
+                        op_char = m_file_op.group(1).upper()
                         op_name = {"M": "modify", "D": "delete+recreate", "A": "add"}.get(op_char, "update")
-                        file_update_path = stripped[2:].strip()
+                        file_update_path = m_file_op.group(2).strip()
                         file_update_is_full = (op_char == "D")
                         short_path = file_update_path.rsplit("/", 1)[-1]
                         yield THINKING_PREFIX + f"📝 {op_name}: {short_path}\n"
@@ -250,6 +296,7 @@ class CodexRunner(BaseCLIRunner):
                     _at_block_boundary = False  # narrative line after file update resets boundary
                     if stripped:
                         yield line + "\n"
+                        _remember_response_line(line)
                     continue
 
                 # pending_exec state: "exec" seen on boundary, buffer until we know if it's real
@@ -273,22 +320,36 @@ class CodexRunner(BaseCLIRunner):
                         # Not confirmed — flush buffered lines as regular response text
                         for pl in pending_exec_buf:
                             yield pl + "\n"
+                            _remember_response_line(pl)
                         pending_exec     = False
                         pending_exec_buf = []
-                        found_end  = True
-                        grab_count = True
+                        pending_usage = True
                         continue
                     else:
                         # Buffer everything (blank lines, command, output) until resolution
                         pending_exec_buf.append(line)
+                        # Safety valve: a real exec block can emit arbitrarily large output
+                        # before the completion line appears. After enough buffered lines,
+                        # prefer bounded memory over perfect false-positive recovery.
+                        if len(pending_exec_buf) > _PENDING_EXEC_MAX_LINES:
+                            yield THINKING_PREFIX + "🔧 exec\n"
+                            if len(pending_exec_buf) > 1:
+                                cmd_line = pending_exec_buf[1].strip()
+                                cmd_preview = cmd_line[:120] + ("…" if len(cmd_line) > 120 else "")
+                                yield THINKING_PREFIX + f"  → {cmd_preview}\n"
+                            pending_exec     = False
+                            pending_exec_buf = []
+                            in_exec          = True
+                            exec_completed   = False
+                            exec_hdr_done    = True
                         continue
 
-                # exec marker — начало tool-блока (ТОЛЬКО на block boundary).
-                # Without the _at_block_boundary guard, bare "exec" anywhere in a response
-                # activates pending_exec and — combined with the substring-matched
-                # completion regex — can silently drain the entire subsequent response.
+                # exec marker — начало tool-блока.
+                # _EXEC_COMPLETE_RE now requires digits+unit so false positives are rare;
+                # removing the _at_block_boundary guard ensures exec blocks after narrative
+                # text are still detected (Codex emits exec anywhere in its response).
                 if stripped == "exec":
-                    if _at_block_boundary and not pending_exec and not in_exec:
+                    if not pending_exec and not in_exec:
                         pending_exec       = True
                         pending_exec_buf   = ["exec"]   # seed buffer with "exec"
                         _at_block_boundary = False
@@ -312,8 +373,7 @@ class CodexRunner(BaseCLIRunner):
                         continue
 
                 if stripped == "tokens used":
-                    found_end  = True
-                    grab_count = True
+                    pending_usage = True
                     continue
 
                 if stripped and all(c == "." for c in stripped):
@@ -339,11 +399,19 @@ class CodexRunner(BaseCLIRunner):
                     _at_block_boundary = False
 
                 yield line + "\n"
+                _remember_response_line(line)
 
         # Flush pending_exec buf as text if stream ended without success confirmation
         if pending_exec and found_codex and not found_end:
             for pl in pending_exec_buf:
                 yield pl + "\n"
+                _remember_response_line(pl)
+
+        if pending_usage:
+            yield "tokens used\n"
+        if pending_usage_count is not None:
+            yield "tokens used\n"
+            yield pending_usage_count + "\n"
 
         # Flush final fragment if any (only if not inside an exec block)
         if line_buf and found_codex and not found_end and not in_exec and not pending_exec:
